@@ -264,6 +264,11 @@ internal class ImageQuestionFlow(
         source: ImageQuestionSource,
         transferDurationMs: Long,
     ) {
+        // Claude code-capture mode takes the glasses photos while it runs.
+        if (com.fersaiyan.cyanbridge.codecapture.CodeCaptureEngine.consumePhoto(env.appContext, imagePath)) {
+            foreground.finish()
+            return
+        }
         pendingPhotoSink?.let { sink ->
             // A decide-once question asked for this photo; it answers in its own conversation.
             pendingPhotoSink = null

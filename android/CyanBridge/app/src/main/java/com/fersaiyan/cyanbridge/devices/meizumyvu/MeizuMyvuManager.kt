@@ -270,7 +270,11 @@ class MeizuMyvuManager private constructor(context: Context) : ConnectionManager
                 Log.w(TAG, "MYVU connection reached HeyCyan glasses; automatic retries stop until the user connects")
             }
             Log.w(TAG, "MYVU connection failed at ${failure.stage}: ${failure.reason}")
-            val retry = connection.autoReconnectAttempt()
+            // The pinned myvu-upstream commit with autoReconnectAttempt() is not published; read the
+            // equivalent private counter of the public upstream (cyanbridge-myvu-connection-fixes) instead.
+            val retry = runCatching {
+                connection.javaClass.getDeclaredField("reconnectAttempt").apply { isAccessible = true }.getInt(connection)
+            }.getOrDefault(0)
             if (MeizuMyvuConnectionPolicy.shouldPromptFailure(retry, wrongGlassesDetected)) {
                 reportFailureOnce(failure)
             } else {

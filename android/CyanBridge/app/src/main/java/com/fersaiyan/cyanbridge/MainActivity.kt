@@ -805,6 +805,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(navigationBack)
         navigator = AppNavigator(this, ViewModelProvider(this)[NavViewModelStores::class.java], glassesRoot, ::onTopScreenChanged)
         if (!navigator.restore(savedInstanceState)) openStartScreen(intent)
+        if (savedInstanceState == null) com.fersaiyan.cyanbridge.codecapture.CodeCaptureActivity.maybeOpenOnStart(this)
         // Creates the top screen, or the glasses screen when nothing covers it.
         navigator.onHostCreated()
         val appearancePreferences = AppearancePreferences(this)

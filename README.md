@@ -2,6 +2,40 @@
   <img src="android/CyanBridge/CyanBridge_parrot_logo.png" alt="CyanBridge" width="120">
 </p>
 
+## Claude (Hermes) 코드 캡처 모드 — 한국어 안내
+
+이 포크(`claude-hermes` 브랜치)는 HeyCyan 안경(예: GUHUAVMI M02)으로 **모니터의 코드 화면을 주기적으로 촬영**하고,
+사진을 **Hermes 게이트웨이의 OpenAI 호환 api_server**(`/v1/chat/completions`, 모델명 `hermes-agent`)를 통해 Claude에게 보내
+코드 추출(OCR) + 누적 병합 + 한국어 개발 조언을 받습니다. 기존 앱 기능은 그대로이며, 앱을 켜면 코드 캡처 화면이 먼저 열립니다
+("기존 앱 화면" 버튼 또는 뒤로가기로 원래 CyanBridge 화면).
+
+### 1. 서버 URL / 키 설정
+1. 앱 첫 화면 **서버 설정**에서 **Claude (Hermes) 프리셋**을 누르면 모델이 `hermes-agent`로 채워집니다.
+2. **Base URL**: Hermes api_server 주소 + `/v1` (예: `https://<터널 주소>/v1`).
+   - API 키를 보내므로 `http://`는 LAN/Tailscale(10.x, 192.168.x, 100.64–127.x, `.ts.net`, `.local`) 주소에서만 허용되고, 공인 주소는 반드시 `https://`여야 합니다.
+3. **API 키**: Hermes의 `API_SERVER_KEY` 값(Bearer). 키는 앱의 암호화 저장소에만 저장되며 저장소(git)에는 들어가지 않습니다.
+4. **저장** → **연결 확인**(`/v1/models` 확인). 저장 시 기존 "원격 서버(self-hosted)" 백엔드가 활성화되어, 기존 음성/사진 질문도 같은 서버로 갑니다.
+
+### 2. 코드 캡처 사용
+- 간격(초, 5~600, 권장 15~30) 입력 → **▶ 주기 캡처 시작** / **■ 중지**, 또는 **지금 1장**.
+- 안경이 블루투스로 연결되어 있어야 하고, 기존 대시보드의 *AI 사진(AI hijack)* 옵션이 켜져 있어야 사진 완료 신호를 받습니다.
+- 거의 같은 사진(64비트 dHash 해밍거리 ≤ 6)은 서버로 보내지 않고, Claude도 변화가 없으면 `===DUPLICATE===`로 응답해 건너뜁니다.
+- 결과: 누적 코드(복사), 최근 조언, 세션 목록(탭=열기, 길게=삭제), **전체 공유**(마크다운), 조언 요약 한국어 TTS(옵션), 현재 코드에 대한 텍스트 질문.
+
+### 3. 지연시간(정직한 한계)
+안경 쪽 경로: BLE 촬영 명령(0x02 비전 모드 + 셔터) → 안경의 사진 완료 알림(앱은 최대 4초 대기) → 사진 전송.
+- **고화질(기본)**: Wi-Fi Direct(P2P) 전송. 전송 모드 명령 타임아웃 10초, 사진 대기 상한 15초. 코드 판독에는 유리하지만 수 초~십수 초가 걸릴 수 있고, 일부 폰은 P2P 중 다른 Wi-Fi 연결이 불안정할 수 있습니다.
+- **BLE 썸네일**(고화질 끄기): 패킷당 요청 방식이라 느리고 해상도가 낮아 작은 글씨 코드는 판독이 어려울 수 있습니다.
+- 그 위에 Claude(Hermes) 응답 시간(이미지+누적 코드, 보통 수 초~수십 초)이 더해집니다. 이전 프레임 분석 중에는 다음 캡처를 건너뛰므로 실제 주기는 `max(간격, 촬영+전송+분석)`입니다.
+- 위 수치는 코드의 타임아웃 값이며 **실제 안경으로 측정한 값이 아닙니다**. 상태줄에 프레임마다 `사진 xxxms + Claude yyyms`가 표시되니 실측해 보세요.
+
+### 4. 휴대폰에서 Hermes에 접근하는 방법(제안)
+Hermes api_server는 컨테이너 안 `127.0.0.1:8642`에서만 열려 있습니다. 공개 노출 전 반드시 `API_SERVER_KEY` 인증을 유지하세요.
+- 권장: Tailscale 등 사설망(`http://100.x.y.z:<포트>/v1` 허용됨) 또는 인증이 있는 터널.
+- 임시: `cloudflared tunnel --url http://127.0.0.1:8642` (HTTPS 무작위 주소, Bearer 키 필수). 키가 없는 상태로는 절대 열지 마세요.
+
+---
+
 # CyanBridge: Local AI for Smart Glasses
 
 CyanBridge is a companion and device-integration project for AI smart glasses, on Android and, in public beta, on iOS.

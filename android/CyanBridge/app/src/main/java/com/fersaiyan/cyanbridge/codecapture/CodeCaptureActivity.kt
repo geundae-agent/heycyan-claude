@@ -1,0 +1,216 @@
+package com.fersaiyan.cyanbridge.codecapture
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Typeface
+import android.os.Bundle
+import android.text.InputType
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import com.fersaiyan.cyanbridge.localmodels.remote.RemoteOpenAiClient
+import com.fersaiyan.cyanbridge.localmodels.remote.RemoteOpenAiPrefs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Main screen of the Claude fork: Hermes server settings ("Claude (Hermes)" preset for the existing
+ * remote OpenAI-compatible backend), periodic code capture start/stop, the running transcript and advice,
+ * stored sessions with copy/share, and a typed question about the current code. Plain views on purpose:
+ * the rest of the app (glasses pairing, other features) stays in MainActivity underneath.
+ */
+class CodeCaptureActivity : Activity() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var status: TextView
+    private lateinit var advice: TextView
+    private lateinit var transcript: TextView
+    private lateinit var startStop: Button
+    private lateinit var sessions: LinearLayout
+    private lateinit var answer: TextView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val pad = (12 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
+        setContentView(ScrollView(this).apply { addView(root) })
+
+        root.addView(header("Claude 코드 캡처 (Hermes)"))
+
+        // --- server ---
+        root.addView(header("서버 설정"))
+        val url = edit("Base URL 예: https://xxxx.trycloudflare.com/v1", RemoteOpenAiPrefs.getBaseUrl(this))
+        val key = edit(
+            if (RemoteOpenAiPrefs.getApiKey(this).isNotBlank()) "API 키 (저장됨 — 바꿀 때만 입력)" else "API 키 (Bearer)",
+            "",
+        ).apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD }
+        val model = edit("모델 (hermes-agent)", RemoteOpenAiPrefs.getModel(this).ifBlank { "hermes-agent" })
+        root.addView(url); root.addView(key); root.addView(model)
+        root.addView(row(
+            button("Claude (Hermes) 프리셋") {
+                model.setText(HERMES_MODEL)
+                if (url.text.isBlank()) url.setText(HERMES_URL_HINT)
+                toast("모델=hermes-agent. URL·키 확인 후 저장하세요")
+            },
+            button("저장") {
+                RemoteOpenAiPrefs.setBaseUrl(this, url.text.toString())
+                if (key.text.isNotBlank()) RemoteOpenAiPrefs.setApiKey(this, key.text.toString())
+                RemoteOpenAiPrefs.setModel(this, model.text.toString().ifBlank { HERMES_MODEL })
+                RemoteOpenAiPrefs.setEnabled(this, true)
+                key.setText("")
+                toast("저장됨 (원격 서버 백엔드 활성화)")
+            },
+            button("연결 확인") {
+                status.text = "연결 확인 중…"
+                scope.launch {
+                    status.text = withContext(Dispatchers.IO) { RemoteOpenAiClient.healthCheck(this@CodeCaptureActivity) }
+                }
+            },
+        ))
+
+        // --- capture settings ---
+        root.addView(header("캡처"))
+        val interval = edit("간격(초) 5~600", CodeCaptureEngine.intervalSec(this).toString())
+            .apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        root.addView(interval)
+        root.addView(check("고화질(Wi-Fi 전송, 느림) — 끄면 BLE 썸네일", CodeCaptureEngine.highQuality(this)) { CodeCaptureEngine.setHighQuality(this, it) })
+        root.addView(check("조언 요약 음성(TTS) 읽기", CodeCaptureEngine.speakAdvice(this)) { CodeCaptureEngine.setSpeakAdvice(this, it) })
+        root.addView(check("앱 시작 시 이 화면 열기", CodeCaptureEngine.openOnStart(this)) { CodeCaptureEngine.setOpenOnStart(this, it) })
+        startStop = button("") {
+            if (CodeCaptureEngine.running) {
+                CodeCaptureEngine.stop()
+            } else {
+                interval.text.toString().toIntOrNull()?.let { CodeCaptureEngine.setIntervalSec(this, it) }
+                if (RemoteOpenAiPrefs.getBaseUrl(this).isBlank()) { toast("먼저 서버 URL을 저장하세요"); return@button }
+                CodeCaptureEngine.start(this)
+            }
+            refresh()
+        }
+        root.addView(row(startStop, button("지금 1장") { CodeCaptureEngine.captureOnce(this) }, button("기존 앱 화면") { finish() }))
+        status = text("").apply { setTypeface(null, Typeface.ITALIC) }
+        root.addView(status)
+
+        // --- results ---
+        root.addView(header("최근 조언"))
+        advice = text("").apply { setTextIsSelectable(true) }
+        root.addView(advice)
+        root.addView(header("누적 코드"))
+        transcript = text("").apply { typeface = Typeface.MONOSPACE; textSize = 12f; setTextIsSelectable(true) }
+        root.addView(transcript)
+        root.addView(row(
+            button("코드 복사") { CodeCaptureEngine.current?.let { copy(it.transcript) } },
+            button("전체 공유") { CodeCaptureEngine.current?.let { share(CodeCaptureEngine.export(it)) } },
+        ))
+
+        // --- question ---
+        root.addView(header("이 코드에 대해 질문"))
+        val q = edit("예: 이 함수의 버그는?", "")
+        root.addView(q)
+        answer = text("").apply { setTextIsSelectable(true) }
+        root.addView(button("질문하기") { ask(q.text.toString()) })
+        root.addView(answer)
+
+        root.addView(header("세션 목록 (탭: 열기, 길게: 삭제)"))
+        sessions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(sessions)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        CodeCaptureEngine.listener = { refresh() }
+        refresh()
+    }
+
+    override fun onPause() {
+        CodeCaptureEngine.listener = null
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun refresh() {
+        startStop.text = if (CodeCaptureEngine.running) "■ 중지" else "▶ 주기 캡처 시작"
+        status.text = "상태: " + CodeCaptureEngine.status
+        val s = CodeCaptureEngine.current
+        advice.text = s?.frames?.lastOrNull()?.advice ?: "(아직 없음)"
+        transcript.text = s?.transcript?.ifBlank { null } ?: "(아직 없음)"
+        sessions.removeAllViews()
+        CodeCaptureEngine.list(this).take(30).forEach { item ->
+            sessions.addView(text("• ${item.title}  (${item.frames.size}프레임)").apply {
+                setPadding(0, 12, 0, 12)
+                setOnClickListener { CodeCaptureEngine.select(item); refresh() }
+                setOnLongClickListener { CodeCaptureEngine.delete(this@CodeCaptureActivity, item.id); refresh(); true }
+            })
+        }
+    }
+
+    private fun ask(question: String) {
+        if (question.isBlank()) return
+        val code = CodeCaptureEngine.current?.transcript.orEmpty()
+        answer.text = "Claude에게 묻는 중…"
+        scope.launch {
+            answer.text = runCatching {
+                withContext(Dispatchers.IO) {
+                    RemoteOpenAiClient.chatCompletion(
+                        this@CodeCaptureActivity,
+                        listOf(
+                            mapOf("role" to "system", "content" to "너는 개발 도우미다. 항상 한국어로 간결하게 답한다."),
+                            mapOf("role" to "user", "content" to "코드:\n```\n$code\n```\n\n질문: $question"),
+                        ),
+                        temperature = 0.3,
+                    )
+                }
+            }.getOrElse { "오류: ${it.message}" }
+        }
+    }
+
+    private fun copy(s: String) {
+        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("code", s))
+        toast("복사됨")
+    }
+
+    private fun share(s: String) {
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, s), "공유"))
+    }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    private fun text(s: String) = TextView(this).apply { text = s; textSize = 14f }
+    private fun header(s: String) = TextView(this).apply { text = s; textSize = 17f; setTypeface(null, Typeface.BOLD); setPadding(0, 24, 0, 8) }
+    private fun edit(hint: String, value: String) = EditText(this).apply { this.hint = hint; setText(value); isSingleLine = true }
+    private fun button(label: String, onClick: () -> Unit) = Button(this).apply { text = label; isAllCaps = false; setOnClickListener { onClick() } }
+    private fun check(label: String, value: Boolean, onChange: (Boolean) -> Unit) =
+        CheckBox(this).apply { text = label; isChecked = value; setOnCheckedChangeListener { _, v -> onChange(v) } }
+    private fun row(vararg views: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
+    }
+
+    companion object {
+        const val HERMES_MODEL = "hermes-agent"
+        const val HERMES_URL_HINT = "https://"
+
+        private var shownThisProcess = false
+
+        /** MainActivity calls this once per process so the code screen is the app's start screen. */
+        fun maybeOpenOnStart(activity: Activity) {
+            if (shownThisProcess || !CodeCaptureEngine.openOnStart(activity)) return
+            shownThisProcess = true
+            activity.startActivity(Intent(activity, CodeCaptureActivity::class.java))
+        }
+    }
+}
