@@ -36,6 +36,32 @@ object CodeCaptureEngine {
     private const val PREFS = "code_capture"
     const val SOURCE_TAG = "code_capture"
     private const val MAX_TRANSCRIPT_CHARS = 24_000
+    /** OCR text this similar to the previous frame's counts as "unchanged" → no Claude call. */
+    internal const val OCR_SAME_THRESHOLD = 0.92
+    /** Below these the OCR is not trusted and the (downscaled, cropped) image goes to Claude instead. */
+    internal const val MIN_OCR_CHARS = 40
+    internal const val MIN_OCR_CONFIDENCE = 0.6f
+    private const val IMAGE_CONTEXT_LINES = 15
+    const val CADENCE_EVERY = 0
+    const val CADENCE_EVERY_N = 1
+    const val CADENCE_MANUAL = 2
+
+    /** Per-session counters shown in the UI. */
+    class Stats {
+        var frames = 0
+        var hashSkips = 0
+        var ocrSkips = 0
+        var cadenceDeferred = 0
+        var claudeCalls = 0
+        var imageCalls = 0
+        var charsSent = 0L
+        var imageBytesSent = 0L
+        var legacyChars = 0L
+        var legacyImages = 0
+        fun summary(): String = "프레임 $frames · 이미지중복 $hashSkips · OCR변화없음 $ocrSkips · 대기(주기) $cadenceDeferred\n" +
+            "Claude 호출 $claudeCalls (이미지 $imageCalls, ${imageBytesSent / 1024}KB) · 보낸 글자 $charsSent\n" +
+            "이전 방식 추정: 호출 $legacyImages(모두 이미지) · 글자 $legacyChars"
+    }
 
     data class Frame(val atMs: Long, val code: String, val advice: String)
 
@@ -48,6 +74,13 @@ object CodeCaptureEngine {
     @Volatile private var lastHash: Long? = null
     @Volatile private var oneShotPending = false
     @Volatile private var awaitingSince = 0L
+    @Volatile private var lastOcrText = ""
+    /** Transcript as of the last Claude call: only the diff against it is sent next time. */
+    @Volatile private var analyzedTranscript = ""
+    @Volatile private var changedSinceCall = 0
+    @Volatile private var fileHint = ""
+    @Volatile var stats = Stats()
+        private set
 
     @Volatile var current: Session? = null
         private set
@@ -67,6 +100,12 @@ object CodeCaptureEngine {
     fun speakAdvice(c: Context) = prefs(c).getBoolean("speak", true)
     fun setSpeakAdvice(c: Context, v: Boolean) = prefs(c).edit().putBoolean("speak", v).apply()
     fun dedupeThreshold(c: Context) = prefs(c).getInt("dedupe_bits", 6)
+    fun imageMode(c: Context) = prefs(c).getBoolean("image_mode", false)
+    fun setImageMode(c: Context, v: Boolean) = prefs(c).edit().putBoolean("image_mode", v).apply()
+    fun cadence(c: Context) = prefs(c).getInt("cadence", CADENCE_EVERY)
+    fun setCadence(c: Context, v: Int) = prefs(c).edit().putInt("cadence", v).apply()
+    fun cadenceN(c: Context) = prefs(c).getInt("cadence_n", 3).coerceIn(2, 50)
+    fun setCadenceN(c: Context, v: Int) = prefs(c).edit().putInt("cadence_n", v.coerceIn(2, 50)).apply()
     fun openOnStart(c: Context) = prefs(c).getBoolean("open_on_start", true)
     fun setOpenOnStart(c: Context, v: Boolean) = prefs(c).edit().putBoolean("open_on_start", v).apply()
 
@@ -83,7 +122,7 @@ object CodeCaptureEngine {
         val app = context.applicationContext
         val s = newSession("세션")
         current = s
-        lastHash = null
+        resetState(s)
         save(app, s)
         setStatus("캡처 시작")
         loopJob = scope.launch {
@@ -106,6 +145,7 @@ object CodeCaptureEngine {
         if (current == null) {
             val s = newSession("단발")
             current = s
+            resetState(s)
             save(app, s)
         }
         oneShotPending = true
@@ -113,7 +153,16 @@ object CodeCaptureEngine {
     }
 
     fun select(s: Session) {
-        if (!running) { current = s; lastHash = null }
+        if (!running) { current = s; resetState(s) }
+    }
+
+    private fun resetState(s: Session) {
+        lastHash = null
+        lastOcrText = ""
+        analyzedTranscript = s.transcript
+        changedSinceCall = 0
+        fileHint = ""
+        stats = Stats()
     }
 
     private fun triggerCapture(app: Context) {
@@ -148,50 +197,199 @@ object CodeCaptureEngine {
     }
 
     private suspend fun process(app: Context, file: File, captureLatencyMs: Long) {
-        val session = current ?: return
-        val hash = runCatching { dHash(file) }.getOrNull()
-        val prev = lastHash
-        if (hash != null && prev != null && java.lang.Long.bitCount(hash xor prev) <= dedupeThreshold(app)) {
-            setStatus("중복 프레임 건너뜀 (사진 ${captureLatencyMs}ms)")
-            file.delete()
-            return
-        }
-        if (!sendMutex.tryLock()) {
-            setStatus("분석 중이라 프레임 건너뜀")
-            return
-        }
+        val session = current ?: run { file.delete(); return }
+        stats.frames++
+        var keepFile = false
         try {
-            setStatus("Claude 분석 중… (사진 수신 ${captureLatencyMs}ms)")
+            val hash = runCatching { dHash(file) }.getOrNull()
+            val prev = lastHash
+            if (hash != null && prev != null && java.lang.Long.bitCount(hash xor prev) <= dedupeThreshold(app)) {
+                stats.hashSkips++
+                setStatus("중복 프레임 건너뜀(이미지 해시, 사진 ${captureLatencyMs}ms)")
+                return
+            }
+            lastHash = hash
+            // What the previous version would have sent for this frame (system + full transcript + image).
+            stats.legacyChars += LEGACY_SYSTEM_PROMPT.length + legacyUserPrompt(session.transcript).length
+            stats.legacyImages++
+
+            val ocr = runCatching { CodeOcr.recognize(file) }
+                .onFailure { Log.w(TAG, "OCR failed", it) }.getOrNull()
+            val ocrText = ocr?.text.orEmpty()
+            val lowConfidence = ocr == null || ocrText.trim().length < MIN_OCR_CHARS ||
+                (ocr.confidence in 0f..MIN_OCR_CONFIDENCE)
+            val useImage = imageMode(app) || lowConfidence
+
+            if (!useImage) {
+                val sim = CodeText.frameSimilarity(lastOcrText, ocrText)
+                if (CodeText.isSameFrame(lastOcrText, ocrText, OCR_SAME_THRESHOLD)) {
+                    stats.ocrSkips++
+                    setStatus("화면 변화 없음(OCR 유사도 ${"%.2f".format(sim)}) — Claude 호출 생략")
+                    return
+                }
+                lastOcrText = ocrText
+                session.transcript = CodeText.stitch(session.transcript, ocrText).takeLast(MAX_TRANSCRIPT_CHARS)
+                changedSinceCall++
+                save(app, session)
+                if (!cadenceDue(app)) {
+                    stats.cadenceDeferred++
+                    setStatus("OCR로 병합됨 — Claude 분석 대기(${pendingLabel(app)})")
+                    return
+                }
+                analyze(app, session, imageFile = null, crop = null, reason = "변경 ${changedSinceCall}프레임")
+            } else {
+                // Image fallback: never cadence-deferred (the local transcript cannot absorb it without Claude).
+                keepFile = true
+                analyze(app, session, imageFile = file, crop = ocr?.textBounds,
+                    reason = if (imageMode(app)) "이미지 모드" else "OCR 신뢰도 낮음")
+            }
+        } finally {
+            if (!keepFile) file.delete()
+        }
+    }
+
+    /** Manual trigger: analyze whatever changed since the last Claude call. */
+    fun analyzeNow(context: Context) {
+        val app = context.applicationContext
+        val s = current ?: return setStatus("세션 없음")
+        scope.launch(Dispatchers.IO) { analyze(app, s, null, null, "수동 요청") }
+    }
+
+    /** On-demand full review of the whole locally merged transcript (the only path that sends it all). */
+    fun fullReview(context: Context) {
+        val app = context.applicationContext
+        val s = current ?: return setStatus("세션 없음")
+        if (s.transcript.isBlank()) return setStatus("누적 코드가 없습니다")
+        scope.launch(Dispatchers.IO) { analyze(app, s, null, null, "전체 리뷰", full = true) }
+    }
+
+    private suspend fun analyze(
+        app: Context,
+        session: Session,
+        imageFile: File?,
+        crop: android.graphics.Rect?,
+        reason: String,
+        full: Boolean = false,
+    ) {
+        if (!sendMutex.tryLock()) {
+            setStatus("분석 중이라 이번 요청은 보류(로컬 병합은 유지)")
+            imageFile?.delete()
+            return
+        }
+        var upload: File? = null
+        try {
+            val userPrompt: String
+            if (imageFile != null) {
+                upload = runCatching { CodeOcr.prepareForUpload(app, imageFile, crop) }.getOrElse { imageFile }
+                userPrompt = buildImagePrompt(session.transcript)
+            } else {
+                val excerpt = if (full) "" else CodeText.changedExcerpt(analyzedTranscript, session.transcript)
+                if (!full && excerpt.isBlank()) {
+                    changedSinceCall = 0
+                    setStatus("분석할 새 변경 없음")
+                    return
+                }
+                userPrompt = if (full) buildFullReviewPrompt(fileHint, session.transcript) else buildTextPrompt(fileHint, excerpt)
+            }
+            val system = if (full) REVIEW_SYSTEM_PROMPT else SYSTEM_PROMPT
+            setStatus("Claude 분석 중… ($reason${if (upload != null) ", 이미지" else ", 텍스트만"})")
             val started = System.currentTimeMillis()
-            val messages = listOf(
-                mapOf("role" to "system", "content" to SYSTEM_PROMPT),
-                mapOf("role" to "user", "content" to buildUserPrompt(session.transcript)),
-            )
+            stats.claudeCalls++
+            if (upload != null) stats.imageCalls++
+            stats.charsSent += system.length + userPrompt.length
+            upload?.let { stats.imageBytesSent += it.length() }
             val reply = RemoteOpenAiClient.chatCompletion(
-                app, messages, maxTokens = 4096, temperature = 0.2, imagePaths = listOf(file.absolutePath),
+                app,
+                listOf(mapOf("role" to "system", "content" to system), mapOf("role" to "user", "content" to userPrompt)),
+                maxTokens = if (full) 4096 else 2048,
+                temperature = 0.2,
+                imagePaths = upload?.let { listOf(it.absolutePath) } ?: emptyList(),
             )
             val parsed = parseReply(reply)
-            lastHash = hash
             if (parsed.duplicate) {
                 setStatus("변경 없음 (Claude ${System.currentTimeMillis() - started}ms)")
-            } else {
-                if (parsed.transcript.isNotBlank()) session.transcript = parsed.transcript.takeLast(MAX_TRANSCRIPT_CHARS)
-                session.frames.add(Frame(System.currentTimeMillis(), parsed.newCode, parsed.advice))
-                save(app, session)
-                setStatus("완료 (사진 ${captureLatencyMs}ms + Claude ${System.currentTimeMillis() - started}ms)")
-                if (speakAdvice(app) && parsed.spoken.isNotBlank()) speak(app, parsed.spoken)
+                return
             }
+            if (parsed.file.isNotBlank()) fileHint = parsed.file
+            val code = stripFence(parsed.newCode)
+            if (code.isNotBlank()) {
+                session.transcript = (if (upload != null) CodeText.stitch(session.transcript, code)
+                else CodeText.applyLineCorrections(session.transcript, code)).takeLast(MAX_TRANSCRIPT_CHARS)
+            }
+            analyzedTranscript = session.transcript
+            changedSinceCall = 0
+            if (upload != null) lastOcrText = ""
+            session.frames.add(Frame(System.currentTimeMillis(), parsed.newCode, (if (full) "[전체 리뷰]\n" else "") + parsed.advice))
+            save(app, session)
+            setStatus("완료 ($reason, Claude ${System.currentTimeMillis() - started}ms)")
+            if (speakAdvice(app) && parsed.spoken.isNotBlank()) speak(app, parsed.spoken)
         } catch (e: Exception) {
             Log.w(TAG, "Code capture request failed", e)
             setStatus("서버 오류: ${e.message?.take(200)}")
         } finally {
             sendMutex.unlock()
-            file.delete()
+            if (upload != null && upload != imageFile) upload.delete()
+            imageFile?.delete()
         }
     }
 
+    private fun cadenceDue(app: Context): Boolean = when (cadence(app)) {
+        CADENCE_EVERY -> true
+        CADENCE_EVERY_N -> changedSinceCall >= cadenceN(app)
+        else -> false
+    }
+
+    private fun pendingLabel(app: Context) = when (cadence(app)) {
+        CADENCE_EVERY_N -> "$changedSinceCall/${cadenceN(app)}"
+        else -> "수동, 변경 ${changedSinceCall}프레임 대기"
+    }
+
     // ---- prompt / parsing ----
-    internal const val SYSTEM_PROMPT = """너는 스마트 안경 카메라로 찍은 컴퓨터 화면 사진에서 소스 코드를 정확히 받아 적고 개발을 돕는 어시스턴트다.
+    internal const val SYSTEM_PROMPT = """너는 스마트 안경으로 찍은 화면의 소스 코드를 받아 개발을 돕는 어시스턴트다.
+입력은 보통 기기 OCR 텍스트의 '변경된 줄'만이다(+ 표시 = 새/바뀐 줄, 숫자 = 누적 코드 줄 번호, 나머지는 문맥). 이미지가 오면 이미지에서 코드를 읽는다.
+규칙:
+- OCR 오인식(l/1, O/0, 따옴표, 괄호 등)만 바로잡고, 추측으로 로직을 고치지 말 것.
+- 변경 부분이 의미 없으면(오인식 잡음 등) ===DUPLICATE=== 한 줄만 출력.
+- 그 외에는 아래 형식만 출력(설명은 한국어, 짧게):
+===FILE===
+<파일명 추정> | <언어>
+===NEW_CODE===
+```<언어>
+<변경 구간 코드를 OCR 오류만 고쳐서. 줄 번호/+ 표시 없이>
+```
+===ADVICE===
+<이 변경 부분에 대한 버그·설명·개선 제안. 줄 번호 인용>
+===SPOKEN===
+<안경 스피커용 한두 문장 요약. 코드는 읽지 말 것>"""
+
+    internal const val REVIEW_SYSTEM_PROMPT = """너는 시니어 코드 리뷰어다. 기기 OCR로 병합한 전체 코드(오인식이 섞일 수 있음)를 리뷰한다.
+아래 형식만 출력(한국어):
+===FILE===
+<파일명 추정> | <언어>
+===ADVICE===
+<전체 구조, 버그, 보안, 개선 제안. 줄 번호 인용. OCR 오류로 보이는 부분은 따로 표시>
+===SPOKEN===
+<한두 문장 요약>"""
+
+    internal fun buildTextPrompt(fileHint: String, excerpt: String): String = buildString {
+        if (fileHint.isNotBlank()) append("파일: ").append(fileHint).append('\n')
+        append("변경된 부분(OCR):\n").append(excerpt)
+    }
+
+    internal fun buildFullReviewPrompt(fileHint: String, transcript: String): String = buildString {
+        if (fileHint.isNotBlank()) append("파일: ").append(fileHint).append('\n')
+        append("전체 코드:\n```\n").append(transcript).append("\n```")
+    }
+
+    /** Image fallback: only a short tail of the local transcript as context, never the whole thing. */
+    internal fun buildImagePrompt(transcript: String): String {
+        val tail = transcript.lines().takeLast(IMAGE_CONTEXT_LINES).joinToString("\n")
+        return if (tail.isBlank()) "사진 속 코드를 추출하고 조언해줘."
+        else "직전까지 코드의 마지막 부분(문맥용):\n```\n$tail\n```\n사진 속 코드를 추출해 NEW_CODE에 넣고 조언해줘."
+    }
+
+    /** Previous version's prompt (full transcript every call) — kept only to report the saving. */
+    internal const val LEGACY_SYSTEM_PROMPT = """너는 스마트 안경 카메라로 찍은 컴퓨터 화면 사진에서 소스 코드를 정확히 받아 적고 개발을 돕는 어시스턴트다.
 규칙:
 - 사진 속 코드를 글자 그대로 추출한다(들여쓰기 유지, 추측으로 고치지 말 것, 안 보이는 부분은 /* 판독 불가 */ 로 표시).
 - 파일명과 언어를 추정한다.
@@ -213,7 +411,7 @@ object CodeCaptureEngine {
 ===SPOKEN===
 <안경 스피커로 읽어줄 한두 문장 한국어 요약. 코드는 읽지 말 것>"""
 
-    internal fun buildUserPrompt(transcript: String): String =
+    internal fun legacyUserPrompt(transcript: String): String =
         if (transcript.isBlank()) "첫 번째 사진이다. 코드를 추출하고 조언해줘."
         else "지금까지의 누적 코드:\n```\n${transcript.takeLast(MAX_TRANSCRIPT_CHARS)}\n```\n새 사진을 추출해서 병합하고 조언해줘."
 
@@ -242,12 +440,12 @@ object CodeCaptureEngine {
         val advice = section("ADVICE")
         val spoken = section("SPOKEN")
         return if (newCode.isEmpty() && advice.isEmpty()) {
-            // The model ignored the format: keep the whole answer as advice.
             Parsed(false, "", "", "", reply.trim(), "")
         } else {
-            Parsed(false, file, (if (file.isNotEmpty()) "// $file\n" else "") + newCode, transcript, advice, spoken)
+            Parsed(false, file, newCode, transcript, advice, spoken)
         }
     }
+
 
     internal fun stripFence(s: String): String {
         val t = s.trim()

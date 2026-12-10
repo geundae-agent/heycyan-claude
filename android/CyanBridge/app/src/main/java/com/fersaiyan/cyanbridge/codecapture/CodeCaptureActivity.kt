@@ -14,6 +14,8 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -40,6 +42,7 @@ class CodeCaptureActivity : Activity() {
     private lateinit var startStop: Button
     private lateinit var sessions: LinearLayout
     private lateinit var answer: TextView
+    private lateinit var counters: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,12 +90,24 @@ class CodeCaptureActivity : Activity() {
         root.addView(interval)
         root.addView(check("고화질(Wi-Fi 전송, 느림) — 끄면 BLE 썸네일", CodeCaptureEngine.highQuality(this)) { CodeCaptureEngine.setHighQuality(this, it) })
         root.addView(check("조언 요약 음성(TTS) 읽기", CodeCaptureEngine.speakAdvice(this)) { CodeCaptureEngine.setSpeakAdvice(this, it) })
+        root.addView(check("이미지 모드(항상 사진 전송 — 기본은 기기 OCR 텍스트만 전송)", CodeCaptureEngine.imageMode(this)) { CodeCaptureEngine.setImageMode(this, it) })
+        root.addView(text("Claude 분석 주기 (OCR 병합·변화 감지는 매 프레임 기기에서)"))
+        val cadenceN = edit("N (2~50)", CodeCaptureEngine.cadenceN(this).toString()).apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        val labels = listOf("변경될 때마다", "변경 N프레임마다", "수동만")
+        root.addView(RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            labels.forEachIndexed { i, l -> addView(RadioButton(this@CodeCaptureActivity).apply { id = 1000 + i; text = l }) }
+            check(1000 + CodeCaptureEngine.cadence(this@CodeCaptureActivity))
+            setOnCheckedChangeListener { _, id -> CodeCaptureEngine.setCadence(this@CodeCaptureActivity, id - 1000) }
+        })
+        root.addView(cadenceN)
         root.addView(check("앱 시작 시 이 화면 열기", CodeCaptureEngine.openOnStart(this)) { CodeCaptureEngine.setOpenOnStart(this, it) })
         startStop = button("") {
             if (CodeCaptureEngine.running) {
                 CodeCaptureEngine.stop()
             } else {
                 interval.text.toString().toIntOrNull()?.let { CodeCaptureEngine.setIntervalSec(this, it) }
+                cadenceN.text.toString().toIntOrNull()?.let { CodeCaptureEngine.setCadenceN(this, it) }
                 if (RemoteOpenAiPrefs.getBaseUrl(this).isBlank()) { toast("먼저 서버 URL을 저장하세요"); return@button }
                 CodeCaptureEngine.start(this)
             }
@@ -101,6 +116,12 @@ class CodeCaptureActivity : Activity() {
         root.addView(row(startStop, button("지금 1장") { CodeCaptureEngine.captureOnce(this) }, button("기존 앱 화면") { finish() }))
         status = text("").apply { setTypeface(null, Typeface.ITALIC) }
         root.addView(status)
+        root.addView(row(
+            button("Claude 분석 요청(변경분)") { CodeCaptureEngine.analyzeNow(this) },
+            button("전체 리뷰") { CodeCaptureEngine.fullReview(this) },
+        ))
+        counters = text("").apply { textSize = 12f }
+        root.addView(counters)
 
         // --- results ---
         root.addView(header("최근 조언"))
@@ -146,6 +167,7 @@ class CodeCaptureActivity : Activity() {
     private fun refresh() {
         startStop.text = if (CodeCaptureEngine.running) "■ 중지" else "▶ 주기 캡처 시작"
         status.text = "상태: " + CodeCaptureEngine.status
+        counters.text = CodeCaptureEngine.stats.summary()
         val s = CodeCaptureEngine.current
         advice.text = s?.frames?.lastOrNull()?.advice ?: "(아직 없음)"
         transcript.text = s?.transcript?.ifBlank { null } ?: "(아직 없음)"

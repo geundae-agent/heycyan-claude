@@ -434,6 +434,8 @@ dependencies {
     // viewModel() for screens that obtain their shared ViewModel while composing.
     implementation(libs.jetbrains.lifecycle.viewmodel.compose)
     implementation "androidx.work:work-runtime-ktx:2.9.1"
+    // Code capture: on-device OCR, bundled Latin model (offline, no Play Services download).
+    implementation "com.google.mlkit:text-recognition:16.0.1"
     // LiteRT-LM's Flow streaming API requires the newer coroutine ABI.
     implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0"
     implementation "com.google.android.gms:play-services-location:21.3.0"

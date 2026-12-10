@@ -27,7 +27,7 @@ os 를 사용하지 않습니다.
         assertFalse(p.duplicate)
         assertEquals("main.py | python", p.file)
         assertEquals("import os\nprint(\"hi\")", p.transcript)
-        assertTrue(p.newCode.startsWith("// main.py | python\n```python"))
+        assertTrue(p.newCode.startsWith("```python"))
         assertEquals("os 를 사용하지 않습니다.", p.advice)
         assertEquals("사용하지 않는 import 가 있어요.", p.spoken)
     }
