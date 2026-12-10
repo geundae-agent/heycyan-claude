@@ -10,6 +10,7 @@ import com.fersaiyan.cyanbridge.ai.image.ImageQuestionSource
 import com.fersaiyan.cyanbridge.ai.image.ImageThumbnailQuality
 import com.fersaiyan.cyanbridge.ai.questions.GlassesQuestions
 import com.fersaiyan.cyanbridge.localmodels.remote.RemoteOpenAiClient
+import com.fersaiyan.cyanbridge.localmodels.remote.RemoteOpenAiPrefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,14 +59,33 @@ object CodeCaptureEngine {
         var imageBytesSent = 0L
         var legacyChars = 0L
         var legacyImages = 0
+        var paCalls = 0
+        var paDeferred = 0
         fun summary(): String = "프레임 $frames · 이미지중복 $hashSkips · OCR변화없음 $ocrSkips · 대기(주기) $cadenceDeferred\n" +
+            (if (paCalls + paDeferred > 0) "PA 전송 $paCalls · PA 간격대기 $paDeferred\n" else "") +
             "Claude 호출 $claudeCalls (이미지 $imageCalls, ${imageBytesSent / 1024}KB) · 보낸 글자 $charsSent\n" +
             "이전 방식 추정: 호출 $legacyImages(모두 이미지) · 글자 $legacyChars"
     }
 
     data class Frame(val atMs: Long, val code: String, val advice: String)
 
-    data class Session(val id: Long, var title: String, var transcript: String, val frames: MutableList<Frame>)
+    data class Session(
+        val id: Long,
+        var title: String,
+        var transcript: String,
+        val frames: MutableList<Frame>,
+        /** User's explicit choice for this session; null = 자동. Never overwritten by the classifier. */
+        var manualPurpose: CapturePurpose? = null,
+        /** Last on-device suggestion (only used while [manualPurpose] is null). */
+        var autoPurpose: CapturePurpose? = null,
+    ) {
+        val purpose: CapturePurpose get() = CapturePurposeClassifier.resolve(manualPurpose, autoPurpose?.let {
+            CapturePurposeClassifier.Suggestion(it, 1.0, 0.0) })
+        val purposeSource: String get() = if (manualPurpose != null) "manual" else "auto"
+    }
+
+    const val DEST_HERMES = "hermes"
+    const val DEST_PA = "pa"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val sendMutex = Mutex()
@@ -108,19 +128,34 @@ object CodeCaptureEngine {
     fun setCadenceN(c: Context, v: Int) = prefs(c).edit().putInt("cadence_n", v.coerceIn(2, 50)).apply()
     fun openOnStart(c: Context) = prefs(c).getBoolean("open_on_start", true)
     fun setOpenOnStart(c: Context, v: Boolean) = prefs(c).edit().putBoolean("open_on_start", v).apply()
+    fun destination(c: Context) = prefs(c).getString("destination", DEST_HERMES) ?: DEST_HERMES
+    fun setDestination(c: Context, v: String) = prefs(c).edit().putString("destination", v).apply()
+    /** Purpose for new sessions: null = 자동(on-device suggestion). */
+    fun defaultPurpose(c: Context): CapturePurpose? = CapturePurpose.fromTag(prefs(c).getString("purpose", null))
+    fun setDefaultPurpose(c: Context, p: CapturePurpose?) = prefs(c).edit().putString("purpose", p?.tag ?: "auto").apply()
 
-    private fun newSession(prefix: String) = Session(
+    /** Manual per-session choice (also remembered for the next session). null = back to 자동. */
+    fun choosePurpose(c: Context, p: CapturePurpose?) {
+        val app = c.applicationContext
+        setDefaultPurpose(app, p)
+        current?.let { it.manualPurpose = p; save(app, it) }
+        setStatus("목적: " + (p?.label ?: "자동(" + (current?.purpose?.label ?: "-") + ")"))
+    }
+    @Volatile private var lastPaSubmit = 0L
+
+    private fun newSession(c: Context, prefix: String) = Session(
         System.currentTimeMillis(),
         prefix + " " + java.text.SimpleDateFormat("MM-dd HH:mm", Locale.KOREA).format(java.util.Date()),
         "",
         mutableListOf(),
+        manualPurpose = defaultPurpose(c),
     )
 
     // ---- lifecycle ----
     fun start(context: Context) {
         if (running) return
         val app = context.applicationContext
-        val s = newSession("세션")
+        val s = newSession(app, "세션")
         current = s
         resetState(s)
         save(app, s)
@@ -143,7 +178,7 @@ object CodeCaptureEngine {
     fun captureOnce(context: Context) {
         val app = context.applicationContext
         if (current == null) {
-            val s = newSession("단발")
+            val s = newSession(app, "단발")
             current = s
             resetState(s)
             save(app, s)
@@ -229,6 +264,9 @@ object CodeCaptureEngine {
                 }
                 lastOcrText = ocrText
                 session.transcript = CodeText.stitch(session.transcript, ocrText).takeLast(MAX_TRANSCRIPT_CHARS)
+                if (session.manualPurpose == null) {
+                    CapturePurposeClassifier.suggest(session.transcript)?.let { session.autoPurpose = it.purpose }
+                }
                 changedSinceCall++
                 save(app, session)
                 if (!cadenceDue(app)) {
@@ -277,11 +315,22 @@ object CodeCaptureEngine {
             return
         }
         var upload: File? = null
+        val purpose = session.purpose
+        val toPa = destination(app) == DEST_PA
         try {
+            if (toPa && imageFile == null) {
+                analyzeViaPa(app, session, purpose, reason, full)
+                return
+            }
+            if (toPa && RemoteOpenAiPrefs.getBaseUrl(app).isBlank()) {
+                // PA chat-device is text-only; without a Hermes server there is nowhere to send the image.
+                setStatus("OCR 신뢰도 낮음 — PA는 이미지 미지원, Hermes 미설정이라 이 프레임 건너뜀")
+                return
+            }
             val userPrompt: String
             if (imageFile != null) {
                 upload = runCatching { CodeOcr.prepareForUpload(app, imageFile, crop) }.getOrElse { imageFile }
-                userPrompt = buildImagePrompt(session.transcript)
+                userPrompt = "[목적: ${purpose.marker} ${purpose.label}]\n" + buildImagePrompt(session.transcript)
             } else {
                 val excerpt = if (full) "" else CodeText.changedExcerpt(analyzedTranscript, session.transcript)
                 if (!full && excerpt.isBlank()) {
@@ -289,10 +338,11 @@ object CodeCaptureEngine {
                     setStatus("분석할 새 변경 없음")
                     return
                 }
-                userPrompt = if (full) buildFullReviewPrompt(fileHint, session.transcript) else buildTextPrompt(fileHint, excerpt)
+                userPrompt = "[목적: ${purpose.marker} ${purpose.label}]\n" +
+                    (if (full) buildFullReviewPrompt(fileHint, session.transcript) else buildTextPrompt(fileHint, excerpt, purpose))
             }
-            val system = if (full) REVIEW_SYSTEM_PROMPT else SYSTEM_PROMPT
-            setStatus("Claude 분석 중… ($reason${if (upload != null) ", 이미지" else ", 텍스트만"})")
+            val system = if (full) purpose.fullReviewSystemPrompt() else purpose.systemPrompt()
+            setStatus("Claude 분석 중… ($reason${if (upload != null) ", 이미지" else ", 텍스트만"}${if (toPa) ", PA 대신 Hermes 이미지 폴백" else ""})")
             val started = System.currentTimeMillis()
             stats.claudeCalls++
             if (upload != null) stats.imageCalls++
@@ -305,6 +355,87 @@ object CodeCaptureEngine {
                 temperature = 0.2,
                 imagePaths = upload?.let { listOf(it.absolutePath) } ?: emptyList(),
             )
+            val analyzedBefore = analyzedTranscript
+            applyReply(app, session, reply, upload != null, full, reason, started)
+            // PA destination: code read from the image by Hermes still has to reach PA → keep it as "unsent".
+            if (toPa) analyzedTranscript = analyzedBefore
+        } catch (e: Exception) {
+            Log.w(TAG, "Code capture request failed", e)
+            setStatus("서버 오류: ${e.message?.take(200)}")
+        } finally {
+            sendMutex.unlock()
+            if (upload != null && upload != imageFile) upload.delete()
+            imageFile?.delete()
+        }
+    }
+
+    @Volatile private var paInFlight = false
+
+    /**
+     * Text-only path to the personal-assistant chat-device (project, default pv). Caller holds [sendMutex] only
+     * for the submit decision; the (slow, up to minutes) PA answer is awaited in the background so glasses
+     * capture + on-device OCR merging keep running. PA allows one job in flight → later changes wait and are
+     * sent together next time.
+     */
+    private fun analyzeViaPa(app: Context, session: Session, purpose: CapturePurpose, reason: String, full: Boolean) {
+        if (!PaChatClient.configured(app)) return setStatus("PA 설정(URL·기기 토큰 32자 이상) 필요")
+        if (paInFlight) {
+            stats.paDeferred++
+            return setStatus("PA 응답 대기 중 — 새 변경분은 다음 전송에 포함")
+        }
+        val before = analyzedTranscript
+        val snapshot = session.transcript
+        val excerpt = if (full) snapshot else CodeText.changedExcerpt(before, snapshot)
+        if (excerpt.isBlank()) {
+            changedSinceCall = 0
+            return setStatus("분석할 새 변경 없음")
+        }
+        val wait = PaChatClient.MIN_SUBMIT_INTERVAL_MS - (System.currentTimeMillis() - lastPaSubmit)
+        if (wait > 0) {
+            stats.paDeferred++
+            return setStatus("PA 전송 간격 대기(${wait / 1000 + 1}초) — 변경분은 다음에 함께 전송")
+        }
+        val payload = PaChatClient.buildPayload(PaChatClient.project(app), PaChatClient.Capture(
+            purpose, session.purposeSource, session.title, fileHint, excerpt, full,
+        ))
+        val project = payload.getString("project")
+        val started = System.currentTimeMillis()
+        lastPaSubmit = started
+        paInFlight = true
+        analyzedTranscript = snapshot
+        changedSinceCall = 0
+        stats.paCalls++
+        stats.charsSent += payload.getString("message").length
+        setStatus("PA($project) 전송 중… ($reason, ${purpose.label}, 텍스트만)")
+        scope.launch(Dispatchers.IO) {
+            try {
+                val result = PaChatClient.send(app, payload)
+                if (!result.ok) {
+                    analyzedTranscript = before
+                    setStatus("PA 거절: ${result.errorCode ?: ""} ${result.text.take(160)}")
+                } else {
+                    val parsed = parseReply(result.text)
+                    if (parsed.file.isNotBlank()) fileHint = parsed.file
+                    if (!parsed.duplicate) {
+                        session.frames.add(Frame(System.currentTimeMillis(), parsed.newCode,
+                            "[PA $project · ${purpose.marker}]" + (if (full) "[전체 리뷰]" else "") + "\n" + parsed.advice))
+                        save(app, session)
+                        if (speakAdvice(app) && parsed.spoken.isNotBlank()) speak(app, parsed.spoken)
+                    }
+                    setStatus("PA 완료 ($reason, ${System.currentTimeMillis() - started}ms)")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "PA request failed", e)
+                analyzedTranscript = before
+                setStatus("PA 오류: ${e.message?.take(200)} — 변경분은 다음에 재전송")
+            } finally {
+                paInFlight = false
+            }
+        }
+    }
+
+    private fun applyReply(app: Context, session: Session, reply: String, imageUsed: Boolean, full: Boolean, reason: String, started: Long) {
+        run {
             val parsed = parseReply(reply)
             if (parsed.duplicate) {
                 setStatus("변경 없음 (Claude ${System.currentTimeMillis() - started}ms)")
@@ -313,23 +444,16 @@ object CodeCaptureEngine {
             if (parsed.file.isNotBlank()) fileHint = parsed.file
             val code = stripFence(parsed.newCode)
             if (code.isNotBlank()) {
-                session.transcript = (if (upload != null) CodeText.stitch(session.transcript, code)
+                session.transcript = (if (imageUsed) CodeText.stitch(session.transcript, code)
                 else CodeText.applyLineCorrections(session.transcript, code)).takeLast(MAX_TRANSCRIPT_CHARS)
             }
             analyzedTranscript = session.transcript
             changedSinceCall = 0
-            if (upload != null) lastOcrText = ""
+            if (imageUsed) lastOcrText = ""
             session.frames.add(Frame(System.currentTimeMillis(), parsed.newCode, (if (full) "[전체 리뷰]\n" else "") + parsed.advice))
             save(app, session)
             setStatus("완료 ($reason, Claude ${System.currentTimeMillis() - started}ms)")
             if (speakAdvice(app) && parsed.spoken.isNotBlank()) speak(app, parsed.spoken)
-        } catch (e: Exception) {
-            Log.w(TAG, "Code capture request failed", e)
-            setStatus("서버 오류: ${e.message?.take(200)}")
-        } finally {
-            sendMutex.unlock()
-            if (upload != null && upload != imageFile) upload.delete()
-            imageFile?.delete()
         }
     }
 
@@ -371,9 +495,9 @@ object CodeCaptureEngine {
 ===SPOKEN===
 <한두 문장 요약>"""
 
-    internal fun buildTextPrompt(fileHint: String, excerpt: String): String = buildString {
+    internal fun buildTextPrompt(fileHint: String, excerpt: String, purpose: CapturePurpose = CapturePurpose.CODE): String = buildString {
         if (fileHint.isNotBlank()) append("파일: ").append(fileHint).append('\n')
-        append("변경된 부분(OCR):\n").append(excerpt)
+        append(purpose.excerptLabel).append(":\n").append(excerpt)
     }
 
     internal fun buildFullReviewPrompt(fileHint: String, transcript: String): String = buildString {
@@ -496,7 +620,8 @@ object CodeCaptureEngine {
         val frames = JSONArray()
         s.frames.forEach { frames.put(JSONObject().put("at", it.atMs).put("code", it.code).put("advice", it.advice)) }
         File(dir(c), "${s.id}.json").writeText(
-            JSONObject().put("id", s.id).put("title", s.title).put("transcript", s.transcript).put("frames", frames).toString(),
+            JSONObject().put("id", s.id).put("title", s.title).put("transcript", s.transcript).put("frames", frames)
+                .put("purpose", s.manualPurpose?.tag ?: "auto").put("auto_purpose", s.autoPurpose?.tag ?: "").toString(),
         )
     }
 
@@ -515,11 +640,12 @@ object CodeCaptureEngine {
             val f = arr.getJSONObject(i)
             Frame(f.optLong("at"), f.optString("code"), f.optString("advice"))
         }
-        return Session(o.getLong("id"), o.optString("title"), o.optString("transcript"), frames)
+        return Session(o.getLong("id"), o.optString("title"), o.optString("transcript"), frames,
+            CapturePurpose.fromTag(o.optString("purpose")), CapturePurpose.fromTag(o.optString("auto_purpose")))
     }
 
     fun export(s: Session): String = buildString {
-        append("# ").append(s.title).append("\n\n## 누적 코드\n```\n").append(s.transcript).append("\n```\n")
+        append("# ").append(s.title).append("  ").append(s.purpose.marker).append(" (").append(s.purpose.label).append(")\n\n## 누적 코드\n```\n").append(s.transcript).append("\n```\n")
         s.frames.forEachIndexed { i, f ->
             append("\n## 프레임 ").append(i + 1).append(" (")
                 .append(java.text.SimpleDateFormat("HH:mm:ss", Locale.KOREA).format(java.util.Date(f.atMs))).append(")\n")

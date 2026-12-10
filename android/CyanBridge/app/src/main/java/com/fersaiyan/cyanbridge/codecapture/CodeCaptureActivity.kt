@@ -83,6 +83,55 @@ class CodeCaptureActivity : Activity() {
             },
         ))
 
+        // --- destination ---
+        root.addView(header("보낼 곳"))
+        root.addView(RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            addView(RadioButton(this@CodeCaptureActivity).apply { id = 2000; text = "Hermes(Claude)" })
+            addView(RadioButton(this@CodeCaptureActivity).apply { id = 2001; text = "개인비서 PA 채팅" })
+            check(if (CodeCaptureEngine.destination(this@CodeCaptureActivity) == CodeCaptureEngine.DEST_PA) 2001 else 2000)
+            setOnCheckedChangeListener { _, id ->
+                CodeCaptureEngine.setDestination(this@CodeCaptureActivity,
+                    if (id == 2001) CodeCaptureEngine.DEST_PA else CodeCaptureEngine.DEST_HERMES)
+            }
+        })
+        root.addView(text("PA: 텍스트(OCR 변경분)만 전송. OCR이 약한 프레임은 Hermes가 설정돼 있으면 Hermes로 이미지 폴백, 없으면 건너뜀."))
+        val paUrl = edit("PA 주소 예: https://chat.example.com", PaChatClient.baseUrl(this))
+        val paToken = edit(
+            if (PaChatClient.token(this).isNotBlank()) "PA 기기 토큰 (저장됨 — 바꿀 때만 입력)" else "PA 기기 토큰 (32자 이상)", "",
+        ).apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD }
+        val paProject = edit("PA 프로젝트 (기본 pv)", PaChatClient.project(this))
+        root.addView(paUrl); root.addView(paToken); root.addView(paProject)
+        root.addView(row(
+            button("PA 저장") {
+                PaChatClient.setBaseUrl(this, paUrl.text.toString())
+                if (paToken.text.isNotBlank()) PaChatClient.setToken(this, paToken.text.toString())
+                PaChatClient.setProject(this, paProject.text.toString())
+                paToken.setText("")
+                toast("PA 저장됨 (프로젝트 ${PaChatClient.project(this)})")
+            },
+            button("PA 연결 확인") {
+                status.text = "PA 확인 중…"
+                scope.launch { status.text = withContext(Dispatchers.IO) { PaChatClient.healthCheck(this@CodeCaptureActivity) } }
+            },
+        ))
+
+        // --- purpose ---
+        root.addView(header("캡처 목적 (세션별)"))
+        root.addView(RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+            addView(RadioButton(this@CodeCaptureActivity).apply { id = 3000; text = "자동 추천 (기기 OCR로 판단, 직접 선택하면 그 값 유지)" })
+            CapturePurpose.values().forEachIndexed { i, p ->
+                addView(RadioButton(this@CodeCaptureActivity).apply { id = 3001 + i; text = "${p.label}  ${p.marker}" })
+            }
+            val chosen = CodeCaptureEngine.current?.manualPurpose ?: CodeCaptureEngine.defaultPurpose(this@CodeCaptureActivity)
+            check(if (chosen == null) 3000 else 3001 + chosen.ordinal)
+            setOnCheckedChangeListener { _, id ->
+                CodeCaptureEngine.choosePurpose(this@CodeCaptureActivity, if (id == 3000) null else CapturePurpose.values()[id - 3001])
+                refresh()
+            }
+        })
+
         // --- capture settings ---
         root.addView(header("캡처"))
         val interval = edit("간격(초) 5~600", CodeCaptureEngine.intervalSec(this).toString())
@@ -108,7 +157,9 @@ class CodeCaptureActivity : Activity() {
             } else {
                 interval.text.toString().toIntOrNull()?.let { CodeCaptureEngine.setIntervalSec(this, it) }
                 cadenceN.text.toString().toIntOrNull()?.let { CodeCaptureEngine.setCadenceN(this, it) }
-                if (RemoteOpenAiPrefs.getBaseUrl(this).isBlank()) { toast("먼저 서버 URL을 저장하세요"); return@button }
+                if (CodeCaptureEngine.destination(this) == CodeCaptureEngine.DEST_PA) {
+                    if (!PaChatClient.configured(this)) { toast("먼저 PA 주소·기기 토큰을 저장하세요"); return@button }
+                } else if (RemoteOpenAiPrefs.getBaseUrl(this).isBlank()) { toast("먼저 서버 URL을 저장하세요"); return@button }
                 CodeCaptureEngine.start(this)
             }
             refresh()
@@ -167,13 +218,15 @@ class CodeCaptureActivity : Activity() {
     private fun refresh() {
         startStop.text = if (CodeCaptureEngine.running) "■ 중지" else "▶ 주기 캡처 시작"
         status.text = "상태: " + CodeCaptureEngine.status
-        counters.text = CodeCaptureEngine.stats.summary()
         val s = CodeCaptureEngine.current
+        val dest = if (CodeCaptureEngine.destination(this) == CodeCaptureEngine.DEST_PA) "PA(${PaChatClient.project(this)})" else "Hermes"
+        counters.text = (s?.let { "목적: ${it.purpose.label} ${it.purpose.marker} (${if (it.manualPurpose != null) "직접 선택" else "자동 추천"}) · 보낼 곳: $dest\n" } ?: "보낼 곳: $dest\n") +
+            CodeCaptureEngine.stats.summary()
         advice.text = s?.frames?.lastOrNull()?.advice ?: "(아직 없음)"
         transcript.text = s?.transcript?.ifBlank { null } ?: "(아직 없음)"
         sessions.removeAllViews()
         CodeCaptureEngine.list(this).take(30).forEach { item ->
-            sessions.addView(text("• ${item.title}  (${item.frames.size}프레임)").apply {
+            sessions.addView(text("• ${item.title}  [${item.purpose.label}]  (${item.frames.size}프레임)").apply {
                 setPadding(0, 12, 0, 12)
                 setOnClickListener { CodeCaptureEngine.select(item); refresh() }
                 setOnLongClickListener { CodeCaptureEngine.delete(this@CodeCaptureActivity, item.id); refresh(); true }
