@@ -13,4 +13,17 @@
         <item name="windowActionBar">false</item>
         <item name="windowNoTitle">true</item>
     </style>
+
+    <!-- 코드 캡처 화면: 폰이 라이트 모드여도 어두운 배경 + 밝은 글자로 고정 (기존엔 검은 글자가 어두운 배경에 묻힘) -->
+    <style name="Theme.CyanBridge.CodeCapture" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/bg_dark</item>
+        <item name="android:colorBackground">@color/bg_dark</item>
+        <item name="android:colorAccent">@color/cyan_accent</item>
+        <item name="android:colorPrimary">@color/cyan_accent</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
+        <item name="android:textColorHint">@color/text_secondary</item>
+        <item name="android:statusBarColor">@color/bg_dark</item>
+        <item name="android:navigationBarColor">@color/bg_dark</item>
+    </style>
 </resources>

@@ -19,6 +19,9 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.fersaiyan.cyanbridge.ui.nav.AppRoute
 import com.fersaiyan.cyanbridge.localmodels.remote.RemoteOpenAiClient
 import com.fersaiyan.cyanbridge.localmodels.remote.RemoteOpenAiPrefs
 import kotlinx.coroutines.CoroutineScope
@@ -48,9 +51,21 @@ class CodeCaptureActivity : Activity() {
         super.onCreate(savedInstanceState)
         val pad = (12 * resources.displayMetrics.density).toInt()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
-        setContentView(ScrollView(this).apply { addView(root) })
+        val scroll = ScrollView(this).apply { addView(root); clipToPadding = false }
+        setContentView(scroll)
+        // targetSdk 36: 화면이 상태표시줄·내비게이션바·키보드 밑까지 그려지므로 그만큼 안쪽 여백을 준다.
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
 
-        root.addView(header("Claude 코드 캡처 (Hermes)"))
+        root.addView(header("Claude 코드 캡처 (Hermes)").apply { textSize = 20f })
+
+        // --- glasses ---
+        root.addView(header("안경 연결"))
+        root.addView(text("블루투스로 안경을 찾아 연결합니다. 안경을 켜고 폰 가까이 두세요. 연결 후 뒤로가기로 이 화면에 돌아오세요."))
+        root.addView(button("안경 연결 (블루투스 검색)") { startActivity(AppRoute.DEVICE_BIND.intent(this)) })
 
         // --- server ---
         root.addView(header("서버 설정"))
@@ -62,7 +77,7 @@ class CodeCaptureActivity : Activity() {
         val model = edit("모델 (hermes-agent)", RemoteOpenAiPrefs.getModel(this).ifBlank { "hermes-agent" })
         root.addView(url); root.addView(key); root.addView(model)
         root.addView(row(
-            button("Claude (Hermes) 프리셋") {
+            button("Hermes 프리셋") {
                 model.setText(HERMES_MODEL)
                 if (url.text.isBlank()) url.setText(HERMES_URL_HINT)
                 toast("모델=hermes-agent. URL·키 확인 후 저장하세요")
@@ -144,7 +159,7 @@ class CodeCaptureActivity : Activity() {
         val cadenceN = edit("N (2~50)", CodeCaptureEngine.cadenceN(this).toString()).apply { inputType = InputType.TYPE_CLASS_NUMBER }
         val labels = listOf("변경될 때마다", "변경 N프레임마다", "수동만")
         root.addView(RadioGroup(this).apply {
-            orientation = RadioGroup.HORIZONTAL
+            orientation = RadioGroup.VERTICAL
             labels.forEachIndexed { i, l -> addView(RadioButton(this@CodeCaptureActivity).apply { id = 1000 + i; text = l }) }
             check(1000 + CodeCaptureEngine.cadence(this@CodeCaptureActivity))
             setOnCheckedChangeListener { _, id -> CodeCaptureEngine.setCadence(this@CodeCaptureActivity, id - 1000) }
@@ -267,12 +282,12 @@ class CodeCaptureActivity : Activity() {
     private fun text(s: String) = TextView(this).apply { text = s; textSize = 14f }
     private fun header(s: String) = TextView(this).apply { text = s; textSize = 17f; setTypeface(null, Typeface.BOLD); setPadding(0, 24, 0, 8) }
     private fun edit(hint: String, value: String) = EditText(this).apply { this.hint = hint; setText(value); isSingleLine = true }
-    private fun button(label: String, onClick: () -> Unit) = Button(this).apply { text = label; isAllCaps = false; setOnClickListener { onClick() } }
+    private fun button(label: String, onClick: () -> Unit) = Button(this).apply { text = label; isAllCaps = false; textSize = 13f; maxLines = 2; setOnClickListener { onClick() } }
     private fun check(label: String, value: Boolean, onChange: (Boolean) -> Unit) =
         CheckBox(this).apply { text = label; isChecked = value; setOnCheckedChangeListener { _, v -> onChange(v) } }
     private fun row(vararg views: View) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
-        views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
+        views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)) }
     }
 
     companion object {

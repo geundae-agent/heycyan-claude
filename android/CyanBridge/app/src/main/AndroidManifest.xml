@@ -93,7 +93,7 @@
 
         <!-- The only screen host: every in-app screen is a destination of its back stack. singleTask keeps
              one instance (one glasses host); intents for it arrive in onNewIntent. -->
-        <activity android:name=".codecapture.CodeCaptureActivity" android:exported="false" android:label="Claude 코드 캡처" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".codecapture.CodeCaptureActivity" android:exported="false" android:label="Claude 코드 캡처" android:theme="@style/Theme.CyanBridge.CodeCapture" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".MainActivity" android:exported="true" android:label="@string/app_name" android:launchMode="singleTask" />
         <!-- The launcher icon keeps the old launcher Activity's name (pinned shortcuts); MainActivity shows onboarding first when needed. -->
         <activity-alias android:name=".ui.WelcomeActivity" android:targetActivity=".MainActivity" android:exported="true">
