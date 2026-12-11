@@ -179,7 +179,7 @@ class CodeCaptureActivity : Activity() {
             }
             refresh()
         }
-        root.addView(row(startStop, button("지금 1장") { CodeCaptureEngine.captureOnce(this) }, button("기존 앱 화면") { finish() }))
+        root.addView(row(startStop, button("지금 1장") { CodeCaptureEngine.captureOnce(this) }, button("기존 앱 화면") { startActivity(Intent(this, com.fersaiyan.cyanbridge.MainActivity::class.java)) }))
         status = text("").apply { setTypeface(null, Typeface.ITALIC) }
         root.addView(status)
         root.addView(row(
