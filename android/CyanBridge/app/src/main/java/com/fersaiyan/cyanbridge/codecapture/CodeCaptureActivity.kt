@@ -152,7 +152,8 @@ class CodeCaptureActivity : Activity() {
         val interval = edit("간격(초) 5~600", CodeCaptureEngine.intervalSec(this).toString())
             .apply { inputType = InputType.TYPE_CLASS_NUMBER }
         root.addView(interval)
-        root.addView(check("고화질(Wi-Fi 전송, 느림) — 끄면 BLE 썸네일", CodeCaptureEngine.highQuality(this)) { CodeCaptureEngine.setHighQuality(this, it) })
+        root.addView(check("무음 촬영 (셔터음 없음 · BLE 사진, 화질 낮음)", CodeCaptureEngine.silent(this)) { CodeCaptureEngine.setSilent(this, it) })
+        root.addView(check("고화질(Wi-Fi 전송, 느림) — 무음 촬영을 끄면 적용", CodeCaptureEngine.highQuality(this)) { CodeCaptureEngine.setHighQuality(this, it) })
         root.addView(check("조언 요약 음성(TTS) 읽기", CodeCaptureEngine.speakAdvice(this)) { CodeCaptureEngine.setSpeakAdvice(this, it) })
         root.addView(check("이미지 모드(항상 사진 전송 — 기본은 기기 OCR 텍스트만 전송)", CodeCaptureEngine.imageMode(this)) { CodeCaptureEngine.setImageMode(this, it) })
         root.addView(text("Claude 분석 주기 (OCR 병합·변화 감지는 매 프레임 기기에서)"))

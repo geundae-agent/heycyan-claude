@@ -121,6 +121,9 @@ object CodeCaptureEngine {
     fun setSpeakAdvice(c: Context, v: Boolean) = prefs(c).edit().putBoolean("speak", v).apply()
     fun dedupeThreshold(c: Context) = prefs(c).getInt("dedupe_bits", 6)
     fun imageMode(c: Context) = prefs(c).getBoolean("image_mode", false)
+    /** 무음 촬영: 셔터 명령 없이 비전 모드 설정 + BLE 썸네일로 받는다(보행 보조와 같은 경로). */
+    fun silent(c: Context) = prefs(c).getBoolean("silent", true)
+    fun setSilent(c: Context, v: Boolean) = prefs(c).edit().putBoolean("silent", v).apply()
     fun setImageMode(c: Context, v: Boolean) = prefs(c).edit().putBoolean("image_mode", v).apply()
     fun cadence(c: Context) = prefs(c).getInt("cadence", CADENCE_EVERY)
     fun setCadence(c: Context, v: Int) = prefs(c).edit().putInt("cadence", v).apply()
@@ -206,6 +209,25 @@ object CodeCaptureEngine {
             return
         }
         awaitingSince = System.currentTimeMillis()
+        if (silent(app)) {
+            setStatus("안경 무음 촬영 요청…")
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    com.fersaiyan.cyanbridge.glasses.GlassesAiPhotoCapture(app)
+                        .capture(quality = 5, settleMs = 250, heyCyanShutter = false)
+                }.onSuccess { photo ->
+                    if (!(running || oneShotPending)) return@onSuccess
+                    oneShotPending = false
+                    val f = File(app.cacheDir, "codecap_${System.currentTimeMillis()}.jpg").apply { writeBytes(photo.jpeg) }
+                    android.util.Log.i("CodeCapture", "무음 촬영 ${photo.jpeg.size}B")
+                    process(app, f, System.currentTimeMillis() - awaitingSince)
+                }.onFailure {
+                    android.util.Log.w("CodeCapture", "무음 촬영 실패", it)
+                    setStatus("무음 촬영 실패: ${it.javaClass.simpleName} ${it.message ?: ""}")
+                }
+            }
+            return
+        }
         setStatus("안경 셔터 요청…")
         val hq = highQuality(app)
         Handler(Looper.getMainLooper()).post {
