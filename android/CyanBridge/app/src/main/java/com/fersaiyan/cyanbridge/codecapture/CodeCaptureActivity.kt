@@ -46,6 +46,8 @@ class CodeCaptureActivity : Activity() {
     private lateinit var sessions: LinearLayout
     private lateinit var answer: TextView
     private lateinit var counters: TextView
+    private lateinit var galleryToggle: Button
+    private lateinit var galleryInfo: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -181,6 +183,15 @@ class CodeCaptureActivity : Activity() {
             refresh()
         }
         root.addView(row(startStop, button("지금 1장") { CodeCaptureEngine.captureOnce(this) }, button("기존 앱 화면") { startActivity(Intent(this, com.fersaiyan.cyanbridge.MainActivity::class.java)) }))
+
+        // --- gallery watch (협업모드) ---
+        root.addView(header("갤러리 감시 (협업모드)"))
+        root.addView(text("공식 HeyCyan 앱의 '폰에 자동 저장'으로 갤러리에 들어오는 새 사진을 감지해 같은 OCR·분석 파이프라인으로 보냅니다. 안경 연결 불필요. 다른 앱에서 '공유 → Claude 캡처'로 보낸 사진도 처리합니다."))
+        galleryToggle = button("") { toggleGallery() }
+        root.addView(row(galleryToggle, button("감시할 폴더 선택") { pickBuckets() }))
+        galleryInfo = text("").apply { textSize = 12f }
+        root.addView(galleryInfo)
+
         status = text("").apply { setTypeface(null, Typeface.ITALIC) }
         root.addView(status)
         root.addView(row(
@@ -213,6 +224,87 @@ class CodeCaptureActivity : Activity() {
         root.addView(header("세션 목록 (탭: 열기, 길게: 삭제)"))
         sessions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(sessions)
+        handleShare(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShare(intent)
+    }
+
+    private fun handleShare(intent: Intent?) {
+        intent ?: return
+        val uris: List<android.net.Uri> = when (intent.action) {
+            Intent.ACTION_SEND -> listOfNotNull(
+                if (android.os.Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java)
+                else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_STREAM),
+            )
+            Intent.ACTION_SEND_MULTIPLE -> (if (android.os.Build.VERSION.SDK_INT >= 33) intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java)
+                else @Suppress("DEPRECATION") intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)).orEmpty()
+            else -> return
+        }
+        intent.action = null // do not re-handle on rotation
+        if (uris.isEmpty()) return toast("공유된 이미지가 없습니다")
+        toast("공유 이미지 ${uris.size}장 처리 시작")
+        scope.launch {
+            val files = withContext(Dispatchers.IO) { uris.mapNotNull { GalleryWatchService.copyToCache(this@CodeCaptureActivity, it) } }
+            files.forEach { CodeCaptureEngine.submitExternalImage(this@CodeCaptureActivity, it, "공유") }
+            if (files.size < uris.size) toast("${uris.size - files.size}장은 읽지 못했습니다")
+        }
+    }
+
+    private fun toggleGallery() {
+        if (GalleryWatchService.isRunning) { GalleryWatchService.stop(this); galleryToggle.postDelayed({ refresh() }, 300); return }
+        if (!serverReady()) return
+        if (!GalleryWatchService.hasReadAccess(this)) {
+            val perms = GalleryWatchService.requiredPermissions().toMutableList()
+            if (android.os.Build.VERSION.SDK_INT >= 33) perms += android.Manifest.permission.POST_NOTIFICATIONS
+            requestPermissions(perms.toTypedArray(), REQ_GALLERY)
+            return
+        }
+        if (GalleryWatchService.partialOnly(this)) toast("'선택한 사진만' 허용 상태라 새 사진이 안 보일 수 있습니다. 설정에서 '모두 허용'을 권장")
+        GalleryWatchService.start(this)
+        galleryToggle.postDelayed({ refresh() }, 500)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_GALLERY) return
+        if (GalleryWatchService.hasReadAccess(this)) toggleGallery() else toast("사진 접근 권한이 필요합니다")
+    }
+
+    private fun pickBuckets() {
+        if (!GalleryWatchService.hasReadAccess(this)) {
+            requestPermissions(GalleryWatchService.requiredPermissions(), REQ_BUCKETS); return
+        }
+        scope.launch {
+            val names = withContext(Dispatchers.IO) { runCatching { GalleryWatchService.listBuckets(this@CodeCaptureActivity) }.getOrDefault(emptyList()) }
+            if (names.isEmpty()) return@launch toast("갤러리 폴더를 찾지 못했습니다")
+            val current = GalleryWatchService.buckets(this@CodeCaptureActivity)
+            val chosen = names.map { n -> current.any { it.equals(n, ignoreCase = true) } }.toBooleanArray()
+            val labels = names.map { if (GalleryFilter.isSuggested(it)) "★ $it (추천)" else it }.toTypedArray()
+            android.app.AlertDialog.Builder(this@CodeCaptureActivity)
+                .setTitle("감시할 폴더 (아무것도 안 고르면 전체)")
+                .setMultiChoiceItems(labels, chosen) { _, i, v -> chosen[i] = v }
+                .setPositiveButton("저장") { _, _ ->
+                    GalleryWatchService.setBuckets(this@CodeCaptureActivity, names.filterIndexed { i, _ -> chosen[i] }.toSet())
+                    refresh()
+                }
+                .setNeutralButton("추천만") { _, _ ->
+                    GalleryWatchService.setBuckets(this@CodeCaptureActivity, GalleryFilter.suggestBuckets(names).toSet())
+                    refresh()
+                }
+                .setNegativeButton("취소", null)
+                .show()
+        }
+    }
+
+    private fun serverReady(): Boolean {
+        if (CodeCaptureEngine.destination(this) == CodeCaptureEngine.DEST_PA) {
+            if (!PaChatClient.configured(this)) { toast("먼저 PA 주소·기기 토큰을 저장하세요"); return false }
+        } else if (RemoteOpenAiPrefs.getBaseUrl(this).isBlank()) { toast("먼저 서버 URL을 저장하세요"); return false }
+        return true
     }
 
     override fun onResume() {
@@ -234,6 +326,9 @@ class CodeCaptureActivity : Activity() {
     private fun refresh() {
         startStop.text = if (CodeCaptureEngine.running) "■ 중지" else "▶ 주기 캡처 시작"
         status.text = "상태: " + CodeCaptureEngine.status
+        galleryToggle.text = if (GalleryWatchService.isRunning) "■ 갤러리 감시 중지" else "▶ 갤러리 감시 시작"
+        galleryInfo.text = "폴더:" + GalleryWatchService.bucketLabel(this) +
+            (if (GalleryWatchService.partialOnly(this)) "\n⚠ 사진 접근이 '선택한 사진만'이라 새 사진을 못 볼 수 있음 — 설정에서 모두 허용" else "")
         val s = CodeCaptureEngine.current
         val dest = if (CodeCaptureEngine.destination(this) == CodeCaptureEngine.DEST_PA) "PA(${PaChatClient.project(this)})" else "Hermes"
         counters.text = (s?.let { "목적: ${it.purpose.label} ${it.purpose.marker} (${if (it.manualPurpose != null) "직접 선택" else "자동 추천"}) · 보낼 곳: $dest\n" } ?: "보낼 곳: $dest\n") +
@@ -295,6 +390,8 @@ class CodeCaptureActivity : Activity() {
         const val HERMES_MODEL = "hermes-agent"
         const val HERMES_URL_HINT = "https://"
 
+        private const val REQ_GALLERY = 7101
+        private const val REQ_BUCKETS = 7102
         private var shownThisProcess = false
 
         /** MainActivity calls this once per process so the code screen is the app's start screen. */

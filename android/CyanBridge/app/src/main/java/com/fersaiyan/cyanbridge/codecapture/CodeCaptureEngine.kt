@@ -308,6 +308,36 @@ object CodeCaptureEngine {
         }
     }
 
+    private val externalMutex = Mutex()
+
+    /**
+     * Gallery watch / share target: an image file (already copied into cacheDir, deleted after use) goes through
+     * the same OCR → dedupe → purpose → Hermes/PA pipeline. No glasses needed; images are processed one by one.
+     */
+    fun submitExternalImage(context: Context, file: File, label: String) {
+        val app = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            externalMutex.lock()
+            try {
+                if (current == null) {
+                    val s = newSession(app, "갤러리")
+                    current = s
+                    resetState(s)
+                    save(app, s)
+                }
+                setStatus("$label 사진 처리 중…")
+                process(app, file, -1)
+            } catch (e: Exception) {
+                Log.w(TAG, "external image failed", e)
+                setStatus("$label 처리 실패: ${e.message?.take(120)}")
+            } finally {
+                externalMutex.unlock()
+            }
+        }
+    }
+
+    fun postStatus(s: String) = setStatus(s)
+
     /** Manual trigger: analyze whatever changed since the last Claude call. */
     fun analyzeNow(context: Context) {
         val app = context.applicationContext
